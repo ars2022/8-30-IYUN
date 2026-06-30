@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Arsendjer</title>
+  <style>
+    :root { --bg: #f0f2f5; --card: #fff; --primary: #0a7cff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: var(--bg); height: 100dvh; display: flex; justify-content: center; align-items: center; }
+    .app { width: 100%; max-width: 500px; height: 100vh; background: var(--card); display: flex; flex-direction: column; overflow: hidden; }
+    .screen { display: none; flex-direction: column; height: 100%; padding: 16px; }
+    .screen.active { display: flex; }
+    input, button { font-size: 16px; padding: 12px; border-radius: 10px; border: 1px solid #d1d5db; width: 100%; margin-bottom: 8px; }
+    button { background: var(--primary); color: white; border: none; cursor: pointer; font-weight: bold; }
+    button.secondary { background: #e5e7eb; color: #1f2937; }
+    .msg { background: #e4e6eb; padding: 10px; border-radius: 12px; margin: 6px 0; max-width: 80%; word-break: break-word; }
+    .msg.me { background: #0084ff; color: white; align-self: flex-end; }
+    .chat-area { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; }
+    .attach-btns { display: flex; gap: 6px; }
+    .attach-btns button { flex: 1; padding: 10px; font-size: 14px; }
+    .hidden { display: none !important; }
+    .contacts-list { list-style: none; padding: 0; }
+    .contact { padding: 12px; background: #f9fafb; margin: 6px 0; border-radius: 10px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; }
+    .contact:hover { background: #eef2ff; }
+    .contact .name { font-weight: 600; }
+    .contact .id { color: #6b7280; font-size: 0.9em; }
+    .recording { background: #ef4444 !important; color: white; }
+    .btn-group { display: flex; gap: 10px; }
+    .btn-group button { flex: 1; }
+    .name-row { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+    .name-row span { font-weight: 600; }
+    .name-row button { width: auto; padding: 6px 12px; margin: 0; }
+    .error-msg { color: red; margin-top: 8px; font-weight: bold; }
+    .file-upload-progress { color: #0a7cff; margin-top: 4px; }
+  </style>
+</head>
+<body>
+<div class="app" id="app">
+  <!-- Экран входа / регистрации -->
+  <div id="loginScreen" class="screen active">
+    <h2>🔐 Arsendjer</h2>
+    <input type="text" id="pubIdInput" placeholder="Публичный ID (уникальный код)">
+    <input type="password" id="secretInput" placeholder="Секретный ключ (для синхронизации)">
+    <input type="text" id="nameInput" placeholder="Твоё имя">
+    <div class="btn-group">
+      <button id="registerBtn" class="secondary">✍️ Зарегистрироваться</button>
+      <button id="loginBtn">🔑 Войти</button>
+    </div>
+    <div id="loginMsg" class="error-msg"></div>
+  </div>
+
+  <!-- Главный экран (контакты) -->
+  <div id="mainScreen" class="screen">
+    <div class="name-row">
+      <span>👤 <span id="currentNameDisplay"></span></span>
+      <button id="changeNameBtn" class="secondary" style="font-size:14px;">✏️</button>
+    </div>
+    <div style="display:flex; gap:6px;">
+      <input type="text" id="addContactInput" placeholder="Введи ID собеседника">
+      <button id="addContactBtn" style="width:auto;">➕ Добавить</button>
+    </div>
+    <div id="addContactMsg" class="error-msg"></div>
+    <h3>📇 Мои контакты</h3>
+    <ul id="contactsList" class="contacts-list"></ul>
+    <button id="logoutBtn" class="secondary" style="margin-top:auto;">🚪 Выйти</button>
+  </div>
+
+  <!-- Экран чата -->
+  <div id="chatScreen" class="screen">
+    <div style="display:flex; align-items:center; gap:10px;">
+      <button id="backBtn" class="secondary" style="width:auto; padding:10px;">←</button>
+      <strong id="chatTitle"></strong>
+    </div>
+    <div id="chatMessages" class="chat-area"></div>
+    <div id="fileUploadProgress" class="file-upload-progress"></div>
+    <div class="attach-btns">
+      <button id="attachPhotoBtn">📷 Фото</button>
+      <button id="attachVideoBtn">🎬 Видео</button>
+      <button id="recordVoiceBtn" class="secondary">🎤 Голос</button>
+    </div>
+    <div style="display:flex; gap:6px;">
+      <input type="text" id="messageInput" placeholder="Сообщение...">
+      <button id="sendBtn" style="width:auto;">→</button>
+    </div>
+    <div id="recordingStatus" style="text-align:center;color:red;font-weight:bold;margin:5px;"></div>
+  </div>
+</div>
+
+<script>
+  window.addEventListener('DOMContentLoaded', () => {
+    // ==================== НАСТРОЙКИ ====================
+    const JSONBOX_BASE = 'https://jsonbox.io/';
+
+    let myPublicId = '';
+    let mySecret = '';
+    let myName = '';
+    let currentChatId = null;
+    let currentContactName = null;
+    let pollingTimer = null;
+
+    // ==================== УТИЛИТЫ ====================
+    async function encryptData(text, password) {
+      const enc = new TextEncoder();
+      const pwHash = await crypto.subtle.digest('SHA-256', enc.encode(password));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const key = await crypto.subtle.importKey('raw', pwHash, { name: 'AES-GCM' }, false, ['encrypt']);
+      const encoded = enc.encode(text);
+      const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded);
+      const combined = new Uint8Array(iv.byteLength + encrypted.byteLength);
+      combined.set(iv, 0);
+      combined.set(new Uint8Array(encrypted), iv.byteLength);
+      return btoa(String.fromCharCode(...combined));
+    }
+
+    async function decryptData(encryptedBase64, password) {
+      const enc = new TextEncoder();
+      const pwHash = await crypto.subtle.digest('SHA-256', enc.encode(password));
+      const key = await crypto.subtle.importKey('raw', pwHash, { name: 'AES-GCM' }, false, ['decrypt']);
+      const combined = Uint8Array.from(atob(encryptedBase64), c => c.charCodeAt(0));
+      const iv = combined.slice(0, 12);
+      const data = combined.slice(12);
+      const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+      return new TextDecoder().decode(decrypted);
+    }
+
+    // ==================== ХРАНИЛИЩЕ ====================
+    function getHistory(contactId) {
+      return JSON.parse(localStorage.getItem(`chat_${myPublicId}_${contactId}`) || '[]');
+    }
+    function setHistory(contactId, messages) {
+      localStorage.setItem(`chat_${myPublicId}_${contactId}`, JSON.stringify(messages.slice(-200)));
+    }
+    function saveMessage(contactId, msg) {
+      msg.time = Date.now();
+      const hist = getHistory(contactId);
+      hist.push(msg);
+      setHistory(contactId, hist);
+      if (currentChatId === contactId) renderChat(contactId);
+    }
+
+    function getContacts() {
+      return JSON.parse(localStorage.getItem(`contacts_${myPublicId}`) || '[]');
+    }
+    function setContacts(contacts) {
+      localStorage.setItem(`contacts_${myPublicId}`, JSON.stringify(contacts));
+    }
+
+    // ==================== ПРОФИЛЬ ПОЛЬЗОВАТЕЛЯ (JSONBOX) ====================
+    async function registerUserProfile(pubId, name, secret) {
+      const profile = {
+        id: pubId,
+        name: name,
+        contacts: getContacts(),
+        chats: {}
+      };
+      // Сохраняем все истории в профиль
+      for (const cid of getContacts()) {
+        profile.chats[cid] = getHistory(cid);
+      }
+      const encrypted = await encryptData(JSON.stringify(profile), secret);
+      // Сохраняем на jsonbox под ключом arsendjer_profile_<pubId>
+      const boxName = `arsendjer_profile_${pubId}`;
+      try {
+        // Сначала удаляем старый, если есть
+        await fetch(JSONBOX_BASE + boxName, { method: 'DELETE' });
+      } catch(e) {}
+      const resp = await fetch(JSONBOX_BASE + boxName, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: encrypted })
+      });
+      return resp.ok;
+    }
+
+    async function loadUserProfile(pubId, secret) {
+      const boxName = `arsendjer_profile_${pubId}`;
+      try {
+        const resp = await fetch(JSONBOX_BASE + boxName, { cache: 'no-cache' });
+        if (!resp.ok) return false;
+        const data = await resp.json();
+        if (!Array.isArray(data) || data.length === 0) return false;
+        const encrypted = data[0].data;
+        const decrypted = await decryptData(encrypted, secret);
+        const profile = JSON.parse(decrypted);
+        if (profile.contacts) setContacts(profile.contacts);
+        if (profile.chats) {
+          for (const [cid, msgs] of Object.entries(profile.chats)) {
+            setHistory(cid, msgs);
+          }
+        }
+        return true;
+      } catch(e) {
+        return false;
+      }
+    }
+
+    // Проверка существования пользователя и получение его имени
+    async function getUserInfo(pubId) {
+      const boxName = `arsendjer_user_${pubId}`;
+      try {
+        const resp = await fetch(JSONBOX_BASE + boxName, { cache: 'no-cache' });
+        if (!resp.ok) return null;
+        const data = await resp.json();
+        if (!Array.isArray(data) || data.length === 0) return null;
+        return data[0]; // { id, name }
+      } catch(e) {
+        return null;
+      }
+    }
+
+    async function registerUserPresence(pubId, name) {
+      const boxName = `arsendjer_user_${pubId}`;
+      try {
+        await fetch(JSONBOX_BASE + boxName, { method: 'DELETE' });
+      } catch(e) {}
+      const resp = await fetch(JSONBOX_BASE + boxName, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: pubId, name: name })
+      });
+      return resp.ok;
+    }
+
+    // ==================== ОБЛАЧНЫЙ ЧАТ ДЛЯ ДИАЛОГА ====================
+    function getChatBoxName(contactId) {
+      const ids = [myPublicId, contactId].sort();
+      return `arsendjer_chat_${ids[0]}_${ids[1]}`;
+    }
+
+    async function uploadChatToCloud(contactId) {
+      const boxName = getChatBoxName(contactId);
+      const messages = getHistory(contactId);
+      try { await fetch(JSONBOX_BASE + boxName, { method: 'DELETE' }); } catch(e) {}
+      try {
+        const resp = await fetch(JSONBOX_BASE + boxName, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(messages)
+        });
+        return resp.ok;
+      } catch(e) { return false; }
+    }
+
+    async function downloadChatFromCloud(contactId) {
+      const boxName = getChatBoxName(contactId);
+      try {
+        const resp = await fetch(JSONBOX_BASE + boxName, { cache: 'no-cache' });
+        if (!resp.ok) return false;
+        const data = await resp.json();
+        if (!Array.isArray(data)) return false;
+        data.sort((a, b) => (a.time || 0) - (b.time || 0));
+        setHistory(contactId, data);
+        return true;
+      } catch(e) { return false; }
+    }
+
+    // ==================== ОТПРАВКА ФАЙЛОВ (CATBOX.MOE) ====================
+    function uploadFileToCatbox(file, callback) {
+      const fd = new FormData();
+      fd.append('reqtype', 'fileupload');
+      fd.append('fileToUpload', file);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', 'https://catbox.moe/user/api.php', true);
+      xhr.onload = function() {
+        if (xhr.status === 200 && xhr.responseText.startsWith('http')) {
+          callback(null, xhr.responseText.trim());
+        } else {
+          callback(new Error(xhr.responseText));
+        }
+      };
+      xhr.onerror = () => callback(new Error('Сеть недоступна'));
+      xhr.send(fd);
+    }
+
+    function showFileProgress(text) {
+      document.getElementById('fileUploadProgress').innerText = text;
+      setTimeout(() => {
+        document.getElementById('fileUploadProgress').innerText = '';
+      }, 2000);
+    }
+
+    async function sendFileMessage(file) {
+      if (!currentChatId) return;
+      showFileProgress('Загрузка файла...');
+      uploadFileToCatbox(file, (err, url) => {
+        if (err) {
+          alert('Ошибка загрузки файла: ' + err.message);
+          showFileProgress('Ошибка!');
+          return;
+        }
+        const msg = {
+          from: myPublicId,
+          name: myName,
+          type: 'file',
+          url: url,
+          filename: file.name || 'file',
+          time: Date.now()
+        };
+        saveMessage(currentChatId, msg);
+        sendChatMessageToCloud(currentChatId, msg);
+        renderChat(currentChatId);
+        showFileProgress('Файл отправлен');
+      });
+    }
+
+    // ==================== ГОЛОСОВЫЕ СООБЩЕНИЯ ====================
+    let mediaRecorder = null;
+    let audioChunks = [];
+    document.getElementById('recordVoiceBtn').addEventListener('click', async () => {
+      const btn = document.getElementById('recordVoiceBtn');
+      const status = document.getElementById('recordingStatus');
+      if (mediaRecorder && mediaRecorder.state === 'recording') {
+        mediaRecorder.stop();
+        btn.classList.remove('recording');
+        status.innerText = '';
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaRecorder = new MediaRecorder(stream);
+        audioChunks = [];
+        mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
+        mediaRecorder.onstop = () => {
+          const blob = new Blob(audioChunks, { type: 'audio/webm' });
+          const file = new File([blob], 'voice.webm', { type: 'audio/webm' });
+          sendFileMessage(file);
+          stream.getTracks().forEach(t => t.stop());
+        };
+        mediaRecorder.start();
+        btn.classList.add('recording');
+        status.innerText = '🔴 Запись... нажми ещё раз для отправки';
+      } catch(e) {
+        alert('Микрофон недоступен: ' + e.message);
+      }
+    });
+
+    // ==================== ЭКРАНЫ ====================
+    const loginScreen = document.getElementById('loginScreen');
+    const mainScreen = document.getElementById('mainScreen');
+    const chatScreen = document.getElementById('chatScreen');
+
+    function showMain() {
+      loginScreen.classList.remove('active');
+      mainScreen.classList.add('active');
+      chatScreen.classList.remove('active');
+      document.getElementById('currentNameDisplay').innerText = myName;
+      updateContactList();
+    }
+
+    async function showChat(contactId, contactName = null) {
+      loginScreen.classList.remove('active');
+      mainScreen.classList.remove('active');
+      chatScreen.classList.add('active');
+      currentChatId = contactId;
+      // Если имя не передано, попробуем получить из контактов
+      if (!contactName) {
+        const contacts = getContacts();
+        const found = contacts.find(c => c.id === contactId);
+        contactName = found ? found.name : contactId;
+      }
+      currentContactName = contactName;
+      document.getElementById('chatTitle').innerText = contactName;
+      await downloadChatFromCloud(contactId);
+      renderChat(contactId);
+      startPolling(contactId);
+    }
+
+    function updateContactList() {
+      const list = document.getElementById('contactsList');
+      const contacts = getContacts();
+      list.innerHTML = '';
+      contacts.forEach(contact => {
+        const li = document.createElement('li');
+        li.className = 'contact';
+        li.innerHTML = `
+          <span class="name">${contact.name || contact.id}</span>
+          <span class="id">${contact.id}</span>
+        `;
+        li.onclick = () => showChat(contact.id, contact.name);
+        list.appendChild(li);
+      });
+    }
+
+    function renderChat(contactId) {
+      const container = document.getElementById('chatMessages');
+      const hist = getHistory(contactId);
+      container.innerHTML = '';
+      hist.forEach(msg => {
+        const div = document.createElement('div');
+        div.className = 'msg ' + (msg.from === myPublicId ? 'me' : '');
+        let content = '';
+        if (msg.type === 'file') {
+          content = `<a href="${msg.url}" target="_blank">📎 ${msg.filename || 'Файл'}</a>`;
+          if (msg.filename && msg.filename.match(/\.(png|jpg|jpeg|gif|webp|svg)$/i)) {
+            content = `<img src="${msg.url}" style="max-width:100%;border-radius:8px;">`;
+          } else if (msg.filename && msg.filename.match(/\.(mp4|webm|mov|avi)$/i)) {
+            content = `<video controls style="max-width:100%;"><source src="${msg.url}" type="video/mp4"></video>`;
+          } else if (msg.type === 'voice' || (msg.filename && msg.filename.endsWith('.webm'))) {
+            content = `<audio controls src="${msg.url}"></audio>`;
+          }
+        } else {
+          content = msg.text || '';
+        }
+        div.innerHTML = `
+          <div style="font-weight:600;font-size:0.85em;">${msg.name || msg.from}</div>
+          ${content}
+          <div style="font-size:0.7em;color:gray;text-align:right;">${new Date(msg.time).toLocaleTimeString()}</div>
+        `;
+        container.appendChild(div);
+      });
+      container.scrollTop = container.scrollHeight;
+    }
+
+    // ==================== ПОЛЛИНГ ====================
+    function startPolling(contactId) {
+      stopPolling();
+      pollingTimer = setInterval(async () => {
+        await downloadChatFromCloud(contactId);
+        if (currentChatId === contactId) renderChat(contactId);
+      }, 2000);
+    }
+
+    function stopPolling() {
+      if (pollingTimer) {
+        clearInterval(pollingTimer);
+        pollingTimer = null;
+      }
+    }
+
+    // ==================== ОТПРАВКА ТЕКСТА И СИНХРОНИЗАЦИЯ ====================
+    async function sendChatMessageToCloud(contactId, msgObj) {
+      // сохраняем локально и загружаем в облако
+      saveMessage(contactId, msgObj);
+      await uploadChatToCloud(contactId);
+    }
+
+    async function sendTextMessage() {
+      const text = document.getElementById('messageInput').value.trim();
+      if (!text || !currentChatId) return;
+      const msg = { from: myPublicId, name: myName, type: 'text', text, time: Date.now() };
+      await sendChatMessageToCloud(currentChatId, msg);
+      document.getElementById('messageInput').value = '';
+      renderChat(currentChatId);
+    }
+
+    // ==================== АУТЕНТИФИКАЦИЯ ====================
+    async function authenticate(isRegistration) {
+      const pub = document.getElementById('pubIdInput').value.trim();
+      const sec = document.getElementById('secretInput').value.trim();
+      const name = document.getElementById('nameInput').value.trim();
+      const msgEl = document.getElementById('loginMsg');
+
+      if (!pub || !name) { msgEl.innerText = 'Введи ID и имя'; return; }
+      if (pub.includes(' ')) { msgEl.innerText = 'ID не должен содержать пробелов'; return; }
+      if (!sec) { msgEl.innerText = 'Введи секретный ключ'; return; }
+
+      myPublicId = pub;
+      mySecret = sec;
+      myName = name;
+
+      if (isRegistration) {
+        // Регистрация: проверяем, не занят ли ID
+        const existing = await getUserInfo(pub);
+        if (existing) {
+          msgEl.innerText = 'Этот ID уже используется. Выберите другой.';
+          return;
+        }
+        // Создаём запись пользователя
+        await registerUserPresence(pub, name);
+        // Сохраняем профиль
+        localStorage.clear();
+        setContacts([]);
+        await registerUserProfile(pub, name, sec);
+        localStorage.setItem('ars_pub', pub);
+        localStorage.setItem('ars_secret', sec);
+        localStorage.setItem('ars_name', name);
+        showMain();
+      } else {
+        // Вход: загружаем профиль
+        const loaded = await loadUserProfile(pub, sec);
+        if (!loaded) {
+          msgEl.innerText = 'Профиль не найден. Проверьте ID и ключ.';
+          return;
+        }
+        // Обновляем запись присутствия (имя)
+        await registerUserPresence(pub, name);
+        myName = name; // используем введённое имя (или из профиля?)
+        // В профиле могло быть другое имя, но мы разрешаем менять имя при входе
+        localStorage.setItem('ars_pub', pub);
+        localStorage.setItem('ars_secret', sec);
+        localStorage.setItem('ars_name', name);
+        showMain();
+      }
+    }
+
+    document.getElementById('registerBtn').addEventListener('click', () => authenticate(true));
+    document.getElementById('loginBtn').addEventListener('click', () => authenticate(false));
+
+    // ==================== ДОБАВЛЕНИЕ КОНТАКТА ====================
+    document.getElementById('addContactBtn').addEventListener('click', async () => {
+      const id = document.getElementById('addContactInput').value.trim();
+      const msgEl = document.getElementById('addContactMsg');
+      if (!id) return;
+      if (id === myPublicId) {
+        msgEl.innerText = 'Нельзя добавить самого себя';
+        return;
+      }
+      // Проверяем существование пользователя
+      const userInfo = await getUserInfo(id);
+      if (!userInfo) {
+        msgEl.innerText = 'Пользователь с таким ID не найден';
+        return;
+      }
+      const contactName = userInfo.name || id;
+      // Добавляем в контакты
+      const contacts = getContacts();
+      const existing = contacts.find(c => c.id === id);
+      if (!existing) {
+        contacts.push({ id: id, name: contactName });
+        setContacts(contacts);
+        // Обновляем профиль в облаке
+        await registerUserProfile(myPublicId, myName, mySecret);
+      }
+      updateContactList();
+      document.getElementById('addContactInput').value = '';
+      msgEl.innerText = '';
+      // Открываем чат с этим контактом
+      showChat(id, contactName);
+    });
+
+    // ==================== ОСТАЛЬНЫЕ КНОПКИ ====================
+    document.getElementById('backBtn').addEventListener('click', () => {
+      stopPolling();
+      currentChatId = null;
+      chatScreen.classList.remove('active');
+      mainScreen.classList.add('active');
+    });
+
+    document.getElementById('sendBtn').addEventListener('click', sendTextMessage);
+
+    document.getElementById('attachPhotoBtn').addEventListener('click', () => {
+      const inp = document.createElement('input');
+      inp.type = 'file';
+      inp.accept = 'image/*';
+      inp.onchange = () => { if (inp.files[0]) sendFileMessage(inp.files[0]); };
+      inp.click();
+    });
+
+    document.getElementById('attachVideoBtn').addEventListener('click', () => {
+      const inp = document.createElement('input');
+      inp.type = 'file';
+      inp.accept = 'video/*';
+      inp.onchange = () => { if (inp.files[0]) sendFileMessage(inp.files[0]); };
+      inp.click();
+    });
+
+    document.getElementById('logoutBtn').addEventListener('click', () => {
+      stopPolling();
+      myPublicId = '';
+      mySecret = '';
+      myName = '';
+      currentChatId = null;
+      loginScreen.classList.add('active');
+      mainScreen.classList.remove('active');
+      chatScreen.classList.remove('active');
+    });
+
+    document.getElementById('changeNameBtn').addEventListener('click', async () => {
+      const newName = prompt('Новое имя:', myName);
+      if (newName && newName.trim() !== '') {
+        myName = newName.trim();
+        localStorage.setItem('ars_name', myName);
+        document.getElementById('currentNameDisplay').innerText = myName;
+        // Обновляем запись присутствия и профиль
+        await registerUserPresence(myPublicId, myName);
+        await registerUserProfile(myPublicId, myName, mySecret);
+        updateContactList(); // чтобы имена контактов обновились (у других)
+      }
+    });
+
+    // Автозаполнение
+    const savedPub = localStorage.getItem('ars_pub');
+    const savedSecret = localStorage.getItem('ars_secret');
+    const savedName = localStorage.getItem('ars_name');
+    if (savedPub) {
+      document.getElementById('pubIdInput').value = savedPub;
+      document.getElementById('secretInput').value = savedSecret || '';
+      document.getElementById('nameInput').value = savedName || '';
+    }
+  });
+</script>
+</body>
+</html>
